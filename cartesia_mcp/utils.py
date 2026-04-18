@@ -2,7 +2,7 @@ import os
 import datetime
 from pathlib import Path
 from cartesia_mcp.custom_types import ToolType
-from cartesia.voice_changer.types import OutputFormatContainer
+from cartesia.types import OutputFormatContainer
 
 def create_output_file(output_directory: str, tool_type: ToolType,
                        extension: OutputFormatContainer) -> Path:

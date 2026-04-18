@@ -1,27 +1,38 @@
 """
-Cartesia MCP Server
+Cartesia MCP Server (audivi fork, SDK 3.x compat, trimmed toolset).
+
+Scope of this fork: only the tools needed to evaluate voice clones for the
+Audivi RLC demo — text_to_speech, list_voices, get_voice, clone_voice.
+The upstream infill / voice_change / localize / delete / update tools were
+removed; they can be re-added once the SDK 3.x signatures settle.
+
+Key compat changes vs. upstream 0.1.6:
+- cartesia.core.* imports removed (module gone in SDK 3.x)
+- request_options parameter dropped from every tool (FastMCP can't json-schema a Callable field)
+- client.tts.bytes signature updated (SDK 3.x: kwargs-only, VoiceSpecifierParam)
+- client.voices.list returns SyncCursorIDPage; we flatten to list[Voice]
+- result.dict() replaced with result.model_dump() (Pydantic v2)
+- client.voices.clone no longer takes `mode` (dropped in 3.x)
 """
 
 import os
 import typing
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
-from cartesia_mcp.custom_types import GeneratedAudioResult, DeleteVoiceResult
-from cartesia import Cartesia
-from cartesia.core.pagination import SyncPager
-from cartesia.voices.requests import LocalizeDialectParams
-from cartesia.voices.types import VoiceMetadata, GenderPresentation, Gender, CloneMode, Voice
-from cartesia.voice_changer.types import OutputFormatContainer
-from cartesia.tts.types import SupportedLanguage, RawEncoding
-from cartesia.tts.requests import OutputFormatParams, TtsRequestVoiceSpecifierParams
-from cartesia.core.request_options import RequestOptions
 
+from cartesia import Cartesia
+from cartesia.types import (
+    GenderPresentation,
+    RawEncoding,
+    SupportedLanguage,
+)
+
+from cartesia_mcp.custom_types import GeneratedAudioResult
 from cartesia_mcp.utils import create_output_file
 
 load_dotenv()
 
 CARTESIA_API_KEY = os.getenv("CARTESIA_API_KEY")
-
 if not CARTESIA_API_KEY:
     raise ValueError("CARTESIA_API_KEY is required")
 
@@ -30,388 +41,202 @@ OUTPUT_DIRECTORY = os.getenv("OUTPUT_DIRECTORY", ".")
 client = Cartesia(api_key=CARTESIA_API_KEY)
 mcp = FastMCP("Cartesia")
 
+
+OutputContainer = typing.Literal["raw", "wav", "mp3"]
+
+
+def _build_output_format(
+    container: OutputContainer,
+    sample_rate: int,
+    encoding: typing.Optional[RawEncoding],
+    bit_rate: typing.Optional[int],
+) -> dict:
+    """Build the SDK 3.x output_format TypedDict from flat parameters.
+
+    SDK 3.x OutputFormat is a union of Raw / Wav / MP3 variants. We assemble
+    the dict shape here so MCP callers pass flat scalars instead of a nested union.
+    """
+    if container == "mp3":
+        if bit_rate is None:
+            raise ValueError("bit_rate is required for mp3 container")
+        return {"container": "mp3", "sample_rate": sample_rate, "bit_rate": bit_rate}
+    if encoding is None:
+        raise ValueError(f"encoding is required for {container} container")
+    return {"container": container, "sample_rate": sample_rate, "encoding": encoding}
+
+
 @mcp.tool(description="""
-        Parameters
-        ----------
-        transcript : str
+    Generate speech audio from text using Cartesia's TTS API.
 
-        voice : TtsRequestVoiceSpecifierParams
+    Parameters
+    ----------
+    transcript : str
+        The text to synthesize.
+    voice_id : str
+        The Cartesia voice ID to synthesize with (from list_voices or clone_voice).
+    container : "raw" | "wav" | "mp3"
+        Output audio container.
+    sample_rate : int
+        Output sample rate in Hz (e.g. 24000 for wav/raw, 44100 for mp3).
+    encoding : str, optional
+        Required for "raw" and "wav" containers (e.g. "pcm_s16le").
+    bit_rate : int, optional
+        Required for "mp3" container (e.g. 128000).
+    model_id : str, optional
+        The Cartesia TTS model. Defaults to "sonic-3".
+    language : str, optional
+        BCP-47 language code (e.g. "en").
+    duration : float, optional
+        Max duration in seconds; usually unnecessary.
 
-        output_format : OutputFormatParams
-
-        model_id : str
-            The ID of the model to use for the generation. See [Models](/build-with-cartesia/models) for available models.
-
-        language : typing.Optional[SupportedLanguage]
-
-        duration : typing.Optional[float]
-            The maximum duration of the audio in seconds. You do not usually need to specify this.
-            If the duration is not appropriate for the length of the transcript, the output audio may be truncated.
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration. You can pass in configuration such as `chunk_size`, and more to customize the request and response.
-
-          """)
+    Returns
+    -------
+    GeneratedAudioResult
+        file_path of the written audio.
+    """)
 def text_to_speech(
     transcript: str,
-    voice: TtsRequestVoiceSpecifierParams,
-    output_format: OutputFormatParams,
-    model_id: typing.Optional[str] = "sonic-3",
+    voice_id: str,
+    container: OutputContainer,
+    sample_rate: int,
+    encoding: typing.Optional[RawEncoding] = None,
+    bit_rate: typing.Optional[int] = None,
+    model_id: str = "sonic-3",
     language: typing.Optional[SupportedLanguage] = None,
     duration: typing.Optional[float] = None,
-    request_options: typing.Optional[RequestOptions] = None,
 ) -> GeneratedAudioResult:
-    result = client.tts.bytes(transcript=transcript,
-                            voice=voice,
-                            output_format=output_format,
-                            model_id=model_id,
-                            language=language,
-                            duration=duration,
-                            request_options=request_options)
+    output_format = _build_output_format(container, sample_rate, encoding, bit_rate)
+    voice: dict = {"mode": "id", "id": voice_id}
 
-    output_file = create_output_file(OUTPUT_DIRECTORY, "text_to_speech",
-                                        output_format["container"])
+    kwargs: dict = {
+        "model_id": model_id,
+        "output_format": output_format,
+        "transcript": transcript,
+        "voice": voice,
+    }
+    if language is not None:
+        kwargs["language"] = language
+    if duration is not None:
+        kwargs["duration"] = duration
 
-    audio_bytes = b"".join(result)
-    with output_file.open("wb") as f:
-        f.write(audio_bytes)
+    chunks = client.tts.bytes(**kwargs)
 
-        return GeneratedAudioResult(file_path=output_file)
+    output_file = create_output_file(OUTPUT_DIRECTORY, "text_to_speech", container)
+    audio_bytes = b"".join(chunks)
+    output_file.write_bytes(audio_bytes)
 
-@mcp.tool(description="""
-        Generate audio that smoothly connects two existing audio segments. This is useful for inserting new speech between existing speech segments while maintaining natural transitions.
-
-        **The cost is 1 credit per character of the infill text plus a fixed cost of 300 credits.**
-
-        At least one of `left_audio` or `right_audio` must be provided.
-
-        As with all generative models, there's some inherent variability, but here's some tips we recommend to get the best results from infill:
-        - Use longer infill transcripts
-          - This gives the model more flexibility to adapt to the rest of the audio
-        - Target natural pauses in the audio when deciding where to clip
-          - This means you don't need word-level timestamps to be as precise
-        - Clip right up to the start and end of the audio segment you want infilled, keeping as much silence in the left/right audio segments as possible
-          - This helps the model generate more natural transitions
-
-        Parameters
-        ----------
-        language : str
-            The language of the transcript
-
-        transcript : str
-            The infill text to generate
-
-        voice_id : str
-            The ID of the voice to use for generating audio
-
-        output_format_container : OutputFormatContainer
-            The format of the output audio
-
-        output_format_sample_rate : int
-            The sample rate of the output audio
-
-        output_format_encoding : typing.Optional[RawEncoding]
-            Required for `raw` and `wav` containers.
-
-        output_format_bit_rate : typing.Optional[int]
-            Required for `mp3` containers.
-
-        left_file_path : typing.Optional[str]
-            The absolute path to the left audio file to infill.
-
-        right_file_path : typing.Optional[str]
-            The absolute path to the right audio file to infill.
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration. You can pass in configuration such as `chunk_size`, and more to customize the request and response.
-          """)
-def infill(
-    language: SupportedLanguage,
-    transcript: str,
-    voice_id: str,
-    output_format_container: OutputFormatContainer,
-    output_format_sample_rate: int,
-    output_format_encoding: typing.Optional[RawEncoding] = None,
-    output_format_bit_rate: typing.Optional[int] = None,
-    left_audio_file_path: typing.Optional[str] = None,
-    right_audio_file_path: typing.Optional[str] = None,
-    request_options: typing.Optional[RequestOptions] = None,
-) -> GeneratedAudioResult:
-    left_audio = open(left_audio_file_path,
-                        "rb") if left_audio_file_path else None
-    right_audio = open(right_audio_file_path,
-                        "rb") if right_audio_file_path else None
-
-    result = client.infill.bytes(
-        model_id="sonic-3",
-        language=language,
-        transcript=transcript,
-        voice_id=voice_id,
-        output_format_container=output_format_container,
-        output_format_sample_rate=output_format_sample_rate,
-        output_format_encoding=output_format_encoding,
-        output_format_bit_rate=output_format_bit_rate,
-        left_audio=left_audio,
-        right_audio=right_audio,
-        request_options=request_options)
-
-    output_file = create_output_file(OUTPUT_DIRECTORY, "infill",
-                                        output_format_container)
-
-    audio_bytes = b"".join(result)
-    with output_file.open("wb") as f:
-        f.write(audio_bytes)
-
-    return GeneratedAudioResult(file_path=output_file)
+    return GeneratedAudioResult(file_path=str(output_file))
 
 
 @mcp.tool(description="""
-        Takes an audio file of speech, and returns an audio file of speech spoken with the same intonation, but with a different voice.
+    Clone a voice from an audio clip. Returns the new voice's metadata (including voice_id).
 
-        Parameters
-        ----------
-        file_path : str
-            The absolute path to the audio file to change.
+    Parameters
+    ----------
+    file_path : str
+        Absolute path to a reference audio file (WAV, FLAC, etc.).
+    name : str
+        Name for the new voice.
+    language : str
+        BCP-47 language code (e.g. "en").
+    description : str, optional
+        Human-readable description.
+    base_voice_id : str, optional
+        Existing Cartesia voice to use as base.
 
-        voice_id : str
-
-        output_format_container : OutputFormatContainer
-
-        output_format_sample_rate : int
-
-        output_format_encoding : typing.Optional[RawEncoding]
-            Required for `raw` and `wav` containers.
-
-        output_format_bit_rate : typing.Optional[int]
-            Required for `mp3` containers.
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration. You can pass in configuration such as `chunk_size`, and more to customize the request and response.
-          
-        """)
-def voice_change(
-    file_path: str,
-    voice_id: str,
-    output_format_container: OutputFormatContainer,
-    output_format_sample_rate: int,
-    output_format_encoding: typing.Optional[RawEncoding] = None,
-    output_format_bit_rate: typing.Optional[int] = None,
-    request_options: typing.Optional[RequestOptions] = None,
-) -> GeneratedAudioResult:
-    result = client.voice_changer.bytes(
-        clip=open(file_path, "rb"),
-        voice_id=voice_id,
-        output_format_container=output_format_container,
-        output_format_sample_rate=output_format_sample_rate,
-        output_format_encoding=output_format_encoding,
-        output_format_bit_rate=output_format_bit_rate,
-        request_options=request_options)
-
-    output_file = create_output_file(OUTPUT_DIRECTORY, "voice_change",
-                                        output_format_container)
-
-    audio_bytes = b"".join(result)
-    with output_file.open("wb") as f:
-        f.write(audio_bytes)
-
-        return GeneratedAudioResult(file_path=output_file)
-
-@mcp.tool(description="""
-        Create a new voice from an existing voice localized to a new language and dialect.
-
-        Parameters
-        ----------
-        voice_id : str
-            The ID of the voice to localize.
-
-        name : str
-            The name of the new localized voice.
-
-        description : str
-            The description of the new localized voice.
-
-        language : SupportedLanguage
-
-        original_speaker_gender : Gender
-
-        dialect : typing.Optional[LocalizeDialectParams]
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-        """)
-def localize_voice(
-    voice_id: str,
-    name: str,
-    description: str,
-    language: SupportedLanguage,
-    original_speaker_gender: Gender,
-    dialect: typing.Optional[LocalizeDialectParams] = None,
-    request_options: typing.Optional[RequestOptions] = None,
-) -> VoiceMetadata:
-    result = client.voices.localize(
-        voice_id=voice_id,
-        name=name,
-        description=description,
-        language=language,
-        original_speaker_gender=original_speaker_gender,
-        dialect=dialect,
-        request_options=request_options)
-    return VoiceMetadata(**result.dict())
-
-
-@mcp.tool(description="""
-        Parameters
-        ----------
-        voice_id : str
-            The ID of the voice to delete.
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-        """)
-def delete_voice(
-    voice_id: str,
-    request_options: typing.Optional[RequestOptions] = None
-) -> DeleteVoiceResult:
-    result = client.voices.delete(id=voice_id,
-                                request_options=request_options)
-    return DeleteVoiceResult(**result.dict())
-
-@mcp.tool(description="""
-        Parameters
-        ----------
-        voice_id : str
-            The ID of the voice to get.
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-        """)
-def get_voice(
-        voice_id: str,
-        request_options: typing.Optional[RequestOptions] = None
-) -> Voice:
-    result = client.voices.get(id=voice_id, request_options=request_options)
-    return Voice(**result.dict())
-
-
-@mcp.tool(description="""
-        Parameters
-        ----------
-        id : VoiceId
-
-        name : str
-            The name of the voice.
-
-        description : str
-            The description of the voice.
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-        """)
-def update_voice(
-        voice_id: str,
-        name: str,
-        description: str,
-        request_options: typing.Optional[RequestOptions] = None
-) -> VoiceMetadata:
-    result = client.voices.update(id=voice_id,
-                                name=name,
-                                description=description,
-                                request_options=request_options)
-    return VoiceMetadata(**result.dict())
-
-@mcp.tool(description="""
-        Clone a voice from an audio clip. This endpoint has two modes, stability and similarity.
-
-        Similarity mode clones are more similar to the source clip, but may reproduce background noise. For these, use an audio clip about 5 seconds long.
-
-        Stability mode clones are more stable, but may not sound as similar to the source clip. For these, use an audio clip 10-20 seconds long.
-
-        Parameters
-        ----------
-        file_path : str
-            The absolute path to the audio file to clone.
-
-        name : str
-            The name of the voice.
-
-        language : SupportedLanguage
-            The language of the voice.
-
-        mode : CloneMode
-            Tradeoff between similarity and stability. Similarity clones sound more like the source clip, but may reproduce background noise. Stability clones always sound like a studio recording, but may not sound as similar to the source clip.
-
-        description : typing.Optional[str]
-            A description for the voice.
-
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-        """)
+    Returns
+    -------
+    VoiceMetadata
+    """)
 def clone_voice(
     file_path: str,
     name: str,
     language: SupportedLanguage,
-    mode: CloneMode,
     description: typing.Optional[str] = None,
-    request_options: typing.Optional[RequestOptions] = None,
-) -> VoiceMetadata:
-    result = client.voices.clone(clip=open(file_path, "rb"),
-                                name=name,
-                                language=language,
-                                mode=mode,
-                                description=description,
-                                request_options=request_options)
-    return VoiceMetadata(**result.dict())
+    base_voice_id: typing.Optional[str] = None,
+) -> dict:
+    with open(file_path, "rb") as fh:
+        kwargs: dict = {
+            "clip": fh,
+            "name": name,
+            "language": language,
+        }
+        if description is not None:
+            kwargs["description"] = description
+        if base_voice_id is not None:
+            kwargs["base_voice_id"] = base_voice_id
+        result = client.voices.clone(**kwargs)
+    return result.model_dump()
+
 
 @mcp.tool(description="""
-        Parameters
-        ----------
-        limit : typing.Optional[int]
-            The number of Voices to return per page, ranging between 1 and 100.
+    Get metadata for a specific voice by ID.
 
-        starting_after : typing.Optional[str]
-            A cursor to use in pagination. `starting_after` is a Voice ID that defines your
-            place in the list. For example, if you make a /voices request and receive 100
-            objects, ending with `voice_abc123`, your subsequent call can include
-            `starting_after=voice_abc123` to fetch the next page of the list.
+    Parameters
+    ----------
+    voice_id : str
 
-        ending_before : typing.Optional[str]
-            A cursor to use in pagination. `ending_before` is a Voice ID that defines your
-            place in the list. For example, if you make a /voices request and receive 100
-            objects, starting with `voice_abc123`, your subsequent call can include
-            `ending_before=voice_abc123` to fetch the previous page of the list.
+    Returns
+    -------
+    Voice
+    """)
+def get_voice(voice_id: str) -> dict:
+    result = client.voices.get(id=voice_id)
+    return result.model_dump()
 
-        is_owner : typing.Optional[bool]
-            Whether to only return voices owned by the current user.
 
-        is_starred : typing.Optional[bool]
-            Whether to only return starred voices.
+@mcp.tool(description="""
+    List voices in the Cartesia account, with optional filters. Returns a flat list
+    (pagination unwrapped server-side; set limit to bound the result size).
 
-        gender : typing.Optional[GenderPresentation]
-            The gender presentation of the voices to return.
+    Parameters
+    ----------
+    limit : int, optional
+        Max voices per page (1-100). Defaults to 10.
+    starting_after : str, optional
+        Pagination cursor — return voices after this voice_id.
+    ending_before : str, optional
+        Pagination cursor — return voices before this voice_id.
+    is_owner : bool, optional
+        Only voices owned by the current user.
+    gender : str, optional
+        Filter by gender presentation.
+    q : str, optional
+        Free-text search.
 
-        request_options : typing.Optional[RequestOptions]
-            Request-specific configuration.
-        """)
+    Returns
+    -------
+    list[Voice]
+    """)
 def list_voices(
     limit: typing.Optional[int] = 10,
     starting_after: typing.Optional[str] = None,
     ending_before: typing.Optional[str] = None,
     is_owner: typing.Optional[bool] = None,
-    is_starred: typing.Optional[bool] = None,
     gender: typing.Optional[GenderPresentation] = None,
-    request_options: typing.Optional[RequestOptions] = None,
-) -> SyncPager[Voice]:
-    result = client.voices.list(limit=limit,
-                                gender=gender,
-                                is_owner=is_owner,
-                                is_starred=is_starred,
-                                starting_after=starting_after,
-                                ending_before=ending_before,
-                                request_options=request_options)
-    return result
+    q: typing.Optional[str] = None,
+) -> list[dict]:
+    kwargs: dict = {}
+    if limit is not None:
+        kwargs["limit"] = limit
+    if starting_after is not None:
+        kwargs["starting_after"] = starting_after
+    if ending_before is not None:
+        kwargs["ending_before"] = ending_before
+    if is_owner is not None:
+        kwargs["is_owner"] = is_owner
+    if gender is not None:
+        kwargs["gender"] = gender
+    if q is not None:
+        kwargs["q"] = q
+
+    page = client.voices.list(**kwargs)
+    return [v.model_dump() for v in page]
+
 
 def main():
     mcp.run(transport="stdio")
+
 
 if __name__ == "__main__":
     main()
